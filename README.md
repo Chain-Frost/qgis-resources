@@ -33,3 +33,23 @@ git submodule update --init qgis-resources
 ## License
 
 This repository is licensed under the [Sustainable Use License v1.0](LICENSE) (`SUL-1.0`).
+
+## FLT conversion scripts
+
+- `scripts/qgis_convert_loaded_flt_to_tif.py` converts loaded FLT rasters to
+  same-stem LZW COG TIFFs with internal overviews and repoints their QGIS layers.
+- `scripts/qgis_convert_selected_flt_to_tif.py` operates on the active FLT layer.
+
+Both scripts deliberately assign EPSG:28350 to the source FLT before conversion;
+this can create or update its PRJ sidecar and does not transform coordinates.
+Only use them where that CRS assignment has been confirmed. Execute explicitly
+from the QGIS Python editor; these scripts have no read-only preview mode.
+Existing TIFFs are refused by default. Project changes remain in memory unless
+the loaded-layer script's explicit save setting is enabled.
+
+Review delivery 2026-12-01: changed scripts pass Ruff 0.16.6 lint/format and
+Python 3.12 grammar/compilation checks on Windows Python 3.14.4. Native QGIS 4,
+GDAL conversion, layer preservation and Windows/UNC publication acceptance
+remain pending. Local Pyright execution is blocked by endpoint policy. The
+independent maintained converter in ryan-tools PR #368 has a separate safety
+and validation contract; this change does not claim its acceptance evidence.

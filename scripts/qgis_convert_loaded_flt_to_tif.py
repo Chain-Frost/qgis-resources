@@ -1,17 +1,22 @@
-"""Convert loaded FLT raster layers to TUFLOW 2026.3 COGs in QGIS 3.
+"""Convert loaded FLT raster layers to TUFLOW 2026.3 COGs in QGIS 4.
 
 Run this file from the QGIS Python editor. Each loaded GDAL raster whose
 source ends in ``.flt`` is converted to ``<same name>.tif`` beside the FLT,
-using the TUFLOW 2026.3 GDAL COG profile with overview generation disabled.
+using the TUFLOW 2026.3 GDAL COG profile with internal overviews. EPSG:28350 is
+first assigned to each source FLT and is then embedded within each TIFF. This
+assigns CRS metadata; it does not transform or resample raster coordinates.
+
+Because the FLT/EHdr format cannot embed a CRS, GDAL may create or update the
+FLT's own PRJ sidecar. The script never creates an external PRJ for the TIFF.
 After a successful conversion, the existing QGIS layer is repointed to the
 GeoTIFF while retaining its layer-tree position, display name, and renderer.
 
 The script is self-contained and uses only PyQGIS and GDAL modules supplied by
-QGIS. It is compatible with Python 3.9 and does not require ryan-tools.
+QGIS 4 with Python 3.12 and does not require ryan-tools.
 
 Existing TIFFs are not overwritten by default. A conversion is first written
 to a temporary TIFF in the destination folder, validated, and then renamed.
-The source FLT and its HDR/PRJ sidecars are never removed.
+The source FLT and its HDR sidecar are never removed.
 """
 
 from __future__ import annotations
@@ -20,17 +25,33 @@ import math
 import os
 import uuid
 from pathlib import Path
-from typing import Dict, Optional, Tuple
 
 from osgeo import gdal, osr
-from qgis.core import Qgis, QgsMapLayer, QgsMessageLog, QgsProject, QgsProviderRegistry, QgsRasterLayer
+from qgis.core import (
+    Qgis,
+    QgsCoordinateReferenceSystem,
+    QgsMapLayer,
+    QgsMessageLog,
+    QgsProject,
+    QgsProviderRegistry,
+    QgsRasterLayer,
+)
 
-SCRIPT_VERSION = "2026-11-04.3"
+SCRIPT_VERSION = "2026-11-10.1"
 
 # -----------------------------------------------------------------------------
-# TUFLOW 2026.3 COG profile with an explicit no-overviews override.
+# Explicit LZW options prevent ambient GDAL ZSTD overview settings from
+# affecting COG generation. One thread avoids codec races in QGIS builds.
 TUFLOW_GDAL_FORMAT = "COG"
-TUFLOW_GDAL_CREATION_OPTIONS: Tuple[str, ...] = ("OVERVIEWS=NONE",)
+TUFLOW_GDAL_CREATION_OPTIONS: tuple[str, ...] = (
+    "COMPRESS=LZW",
+    "OVERVIEWS=IGNORE_EXISTING",
+    "OVERVIEW_COMPRESS=LZW",
+    "NUM_THREADS=1",
+    "BIGTIFF=IF_SAFER",
+)
+
+TARGET_CRS = "EPSG:28350"
 
 # Enabling this may replace an existing TIFF. Loaded TIFF destinations are
 # still protected because replacing a file that QGIS has open is unsafe.
@@ -45,14 +66,26 @@ LOG_TAG = "FLT to compressed GeoTIFF"
 
 def _log(message: str, level: Qgis.MessageLevel = Qgis.Info) -> None:
     """Write a message to the Python console and QGIS message log."""
-    print("[{}] {}".format(LOG_TAG, message))
+    print(f"[{LOG_TAG}] {message}")
     QgsMessageLog.logMessage(message, LOG_TAG, level)
 
 
-def _validate_settings() -> Optional[str]:
+def _validate_settings() -> str | None:
     """Return an actionable error for invalid editable settings."""
-    if TUFLOW_GDAL_FORMAT != "COG" or TUFLOW_GDAL_CREATION_OPTIONS != ("OVERVIEWS=NONE",):
-        return "The profile must use GDAL format 'COG' with only the 'OVERVIEWS=NONE' creation option."
+    expected_options = (
+        "COMPRESS=LZW",
+        "OVERVIEWS=IGNORE_EXISTING",
+        "OVERVIEW_COMPRESS=LZW",
+        "NUM_THREADS=1",
+        "BIGTIFF=IF_SAFER",
+    )
+    if TUFLOW_GDAL_FORMAT != "COG" or TUFLOW_GDAL_CREATION_OPTIONS != expected_options:
+        return "The COG profile settings are invalid."
+    if TARGET_CRS != "EPSG:28350":
+        return "TARGET_CRS must remain EPSG:28350 for this workflow."
+    target_srs = osr.SpatialReference()
+    if target_srs.SetFromUserInput(TARGET_CRS) != 0:
+        return "GDAL could not initialise the required EPSG:28350 CRS."
     if gdal.GetDriverByName(TUFLOW_GDAL_FORMAT) is None:
         return "This QGIS GDAL installation does not provide the COG driver."
     if not isinstance(OVERWRITE_EXISTING_TIFS, bool):
@@ -62,7 +95,7 @@ def _validate_settings() -> Optional[str]:
     return None
 
 
-def _decoded_source_path(layer: QgsRasterLayer, project: QgsProject) -> Optional[Path]:
+def _decoded_source_path(layer: QgsRasterLayer, project: QgsProject) -> Path | None:
     """Return a local source path for a loaded GDAL raster layer."""
     if layer.providerType().lower() != "gdal":
         return None
@@ -81,10 +114,10 @@ def _decoded_source_path(layer: QgsRasterLayer, project: QgsProject) -> Optional
 
 def _path_key(path: Path) -> str:
     """Return a case-insensitive lexical key without dereferencing links."""
-    return os.path.normcase(os.path.abspath(str(path)))
+    return os.path.normcase(str(path.absolute()))
 
 
-def _same_number(left: Optional[float], right: Optional[float]) -> bool:
+def _same_number(left: float | None, right: float | None) -> bool:
     """Compare optional numeric metadata, treating two NaNs as equal."""
     if left is None or right is None:
         return left is right
@@ -107,8 +140,59 @@ def _same_spatial_reference(source_wkt: str, output_wkt: str) -> bool:
     return bool(source_srs.IsSame(output_srs))
 
 
-def _validate_output(source_dataset: gdal.Dataset, output_path: Path) -> Tuple[bool, str]:
+def _target_projection_wkt() -> str:
+    """Return the GDAL WKT representation of the required output CRS."""
+    target_srs = osr.SpatialReference()
+    if target_srs.SetFromUserInput(TARGET_CRS) != 0:
+        message = f"GDAL could not initialise {TARGET_CRS}."
+        raise RuntimeError(message)
+    return target_srs.ExportToWkt()
+
+
+def _assign_source_crs(source_path: Path, target_projection: str) -> tuple[bool, str]:
+    """Assign and verify the target CRS on an FLT before conversion."""
+    try:
+        source_dataset = gdal.Open(str(source_path), gdal.GA_Update)
+    except RuntimeError as error:
+        return False, f"GDAL could not open the source FLT for its required CRS update: {error}"
+    if source_dataset is None:
+        return False, "GDAL could not open the source FLT for its required CRS update"
+
+    try:
+        if source_dataset.SetProjection(target_projection) != gdal.CE_None:
+            return False, f"GDAL could not assign {TARGET_CRS} to the source FLT"
+        source_dataset.FlushCache()
+    except RuntimeError as error:
+        return False, f"GDAL could not assign {TARGET_CRS} to the source FLT: {error}"
+    finally:
+        source_dataset = None
+
+    try:
+        check_dataset = gdal.Open(str(source_path), gdal.GA_ReadOnly)
+    except RuntimeError as error:
+        return False, f"GDAL could not reopen the source FLT after assigning its CRS: {error}"
+    if check_dataset is None:
+        return False, "GDAL could not reopen the source FLT after assigning its CRS"
+    try:
+        stored_projection = check_dataset.GetProjectionRef()
+    finally:
+        check_dataset = None
+
+    if not _same_spatial_reference(target_projection, stored_projection):
+        return False, f"the source FLT did not retain the required {TARGET_CRS} assignment"
+    return True, ""
+
+
+def _validate_output(
+    source_dataset: gdal.Dataset,
+    output_path: Path,
+    expected_projection: str,
+) -> tuple[bool, str]:
     """Check that the translated raster retains essential source properties."""
+    external_sidecars = (Path(str(output_path) + ".aux.xml"), Path(str(output_path) + ".ovr"))
+    if any(path.exists() for path in external_sidecars):
+        return False, "output relies on an external auxiliary or overview file"
+
     output_dataset = gdal.Open(str(output_path), gdal.GA_ReadOnly)
     if output_dataset is None:
         return False, "GDAL could not reopen the output"
@@ -123,18 +207,22 @@ def _validate_output(source_dataset: gdal.Dataset, output_path: Path) -> Tuple[b
 
         if output_dataset.GetGeoTransform() != source_dataset.GetGeoTransform():
             return False, "output geotransform differs from the FLT"
-        if not _same_spatial_reference(source_dataset.GetProjectionRef(), output_dataset.GetProjectionRef()):
-            return False, "output coordinate reference system differs from the FLT"
+        output_projection = output_dataset.GetProjectionRef()
+        if not output_projection:
+            return False, "output TIFF does not contain an internal CRS"
+        if not _same_spatial_reference(expected_projection, output_projection):
+            return False, "output coordinate reference system differs from the expected CRS"
 
         for band_number in range(1, source_dataset.RasterCount + 1):
             source_band = source_dataset.GetRasterBand(band_number)
             output_band = output_dataset.GetRasterBand(band_number)
             if source_band.DataType != output_band.DataType:
-                return False, "output data type differs for band {}".format(band_number)
+                return False, f"output data type differs for band {band_number}"
             if not _same_number(source_band.GetNoDataValue(), output_band.GetNoDataValue()):
-                return False, "output NoData value differs for band {}".format(band_number)
-            if output_band.GetOverviewCount() != 0:
-                return False, "output unexpectedly contains overviews for band {}".format(band_number)
+                return False, f"output NoData value differs for band {band_number}"
+            needs_overviews = max(output_dataset.RasterXSize, output_dataset.RasterYSize) > 512
+            if needs_overviews and output_band.GetOverviewCount() == 0:
+                return False, f"output is missing internal overviews for band {band_number}"
 
         layout = output_dataset.GetMetadataItem("LAYOUT", "IMAGE_STRUCTURE")
         if (layout or "").upper() != "COG":
@@ -151,25 +239,40 @@ def _validate_output(source_dataset: gdal.Dataset, output_path: Path) -> Tuple[b
 
 def _remove_temporary_output(temporary_path: Path) -> None:
     """Remove only temporary files created by this script."""
-    for path in (temporary_path, Path(str(temporary_path) + ".aux.xml")):
+    temporary_files = (
+        temporary_path,
+        Path(str(temporary_path) + ".aux.xml"),
+        Path(str(temporary_path) + ".ovr"),
+        Path(str(temporary_path) + ".ovr.tmp"),
+        Path(str(temporary_path) + ".msk"),
+    )
+    for path in temporary_files:
         try:
             path.unlink()
         except FileNotFoundError:
             pass
         except OSError as error:
-            _log("Could not remove temporary file {}: {}".format(path, error), Qgis.Warning)
+            _log(f"Could not remove temporary file {path}: {error}", Qgis.Warning)
 
 
-def _convert_flt(source_path: Path, output_path: Path, loaded_path_keys: set[str]) -> Tuple[bool, str]:
+def _convert_flt(
+    source_path: Path,
+    output_path: Path,
+    loaded_path_keys: set[str],
+) -> tuple[bool, str, bool]:
     """Create and validate one compressed TIFF using a same-folder temp file."""
     if not source_path.is_file():
-        return False, "source file does not exist: {}".format(source_path)
+        return False, f"source file does not exist: {source_path}", False
 
     output_exists = output_path.exists()
     if output_exists and not OVERWRITE_EXISTING_TIFS:
-        return False, "destination already exists (overwrite is disabled): {}".format(output_path)
+        return False, f"destination already exists (overwrite is disabled): {output_path}", False
     if output_exists and _path_key(output_path) in loaded_path_keys:
-        return False, "destination is currently loaded in QGIS and cannot be safely overwritten: {}".format(output_path)
+        return (
+            False,
+            f"destination is currently loaded in QGIS and cannot be safely overwritten: {output_path}",
+            False,
+        )
     if output_exists:
         possible_sidecars = (
             Path(str(output_path) + ".aux.xml"),
@@ -181,17 +284,24 @@ def _convert_flt(source_path: Path, output_path: Path, loaded_path_keys: set[str
         )
         existing_sidecars = [path for path in possible_sidecars if path.exists()]
         if existing_sidecars:
-            return False, "existing TIFF has sidecar files that will not be replaced safely: {}".format(
-                ", ".join(str(path) for path in existing_sidecars)
+            return (
+                False,
+                "existing TIFF has sidecar files that will not be replaced safely: {}".format(
+                    ", ".join(str(path) for path in existing_sidecars)
+                ),
+                False,
             )
+
+    target_projection = _target_projection_wkt()
+    source_crs_assigned, assignment_error = _assign_source_crs(source_path, target_projection)
+    if not source_crs_assigned:
+        return False, f"CRS assignment failed for {source_path}: {assignment_error}", False
 
     source_dataset = gdal.Open(str(source_path), gdal.GA_ReadOnly)
     if source_dataset is None:
-        return False, "GDAL could not open {}".format(source_path)
+        return False, f"GDAL could not reopen {source_path} after assigning its CRS", True
 
-    temporary_path = output_path.with_name(
-        ".{}.{}.temporary.tif".format(output_path.stem, uuid.uuid4().hex)
-    )
+    temporary_path = output_path.with_name(f".{output_path.stem}.{uuid.uuid4().hex}.temporary.tif")
     try:
         translated = gdal.Translate(
             str(temporary_path),
@@ -199,30 +309,39 @@ def _convert_flt(source_path: Path, output_path: Path, loaded_path_keys: set[str
             options=gdal.TranslateOptions(
                 format=TUFLOW_GDAL_FORMAT,
                 creationOptions=list(TUFLOW_GDAL_CREATION_OPTIONS),
+                outputSRS=target_projection,
             ),
         )
         if translated is None:
-            return False, "GDAL translation failed for {}".format(source_path)
+            return False, f"GDAL translation failed for {source_path}", True
         translated.FlushCache()
         translated = None
 
-        valid, reason = _validate_output(source_dataset, temporary_path)
+        valid, reason = _validate_output(source_dataset, temporary_path, target_projection)
         if not valid:
-            return False, "validation failed for {}: {}".format(source_path, reason)
+            return False, f"validation failed for {source_path}: {reason}", True
 
         # Repeat the collision check immediately before the atomic rename.
         if output_path.exists() and not OVERWRITE_EXISTING_TIFS:
-            return False, "destination appeared during conversion: {}".format(output_path)
-        os.replace(str(temporary_path), str(output_path))
-        return True, ""
+            return False, f"destination appeared during conversion: {output_path}", True
+        temporary_path.replace(output_path)
+        return True, "", True
     except (OSError, RuntimeError) as error:
-        return False, "conversion failed for {}: {}".format(source_path, error)
+        return (
+            False,
+            f"conversion failed for {source_path} after its CRS was assigned to {TARGET_CRS}: {error}",
+            True,
+        )
     finally:
         source_dataset = None
         _remove_temporary_output(temporary_path)
 
 
-def _replace_layer_source(layer: QgsRasterLayer, output_path: Path) -> Tuple[bool, str]:
+def _replace_layer_source(
+    layer: QgsRasterLayer,
+    output_path: Path,
+    target_crs: QgsCoordinateReferenceSystem,
+) -> tuple[bool, str]:
     """Repoint a layer while preserving its display name and renderer."""
     old_source = layer.source()
     old_name = layer.name()
@@ -238,12 +357,13 @@ def _replace_layer_source(layer: QgsRasterLayer, output_path: Path) -> Tuple[boo
 
     if renderer is not None:
         layer.setRenderer(renderer)
+    layer.setCrs(target_crs)
     layer.setName(old_name)
     layer.triggerRepaint()
     return True, ""
 
 
-def main() -> Dict[str, int]:
+def main() -> dict[str, int]:
     """Convert loaded FLT layers and return summary counts."""
     setting_error = _validate_settings()
     if setting_error is not None:
@@ -270,49 +390,60 @@ def main() -> Dict[str, int]:
         if source_path is not None and source_path.suffix.lower() == ".flt"
     ]
 
-    _log("Script version {} found {} loaded FLT layer(s).".format(SCRIPT_VERSION, len(flt_layers)))
+    _log(f"Script version {SCRIPT_VERSION} found {len(flt_layers)} loaded FLT layer(s).")
     results = {"converted": 0, "repointed": 0, "failed": 0}
-    conversions: Dict[str, Tuple[bool, Path, str]] = {}
+    conversions: dict[str, tuple[bool, Path, str, bool]] = {}
+    source_crs_changed = False
+    target_qgis_crs = QgsCoordinateReferenceSystem(TARGET_CRS)
+    if not target_qgis_crs.isValid():
+        _log(f"QGIS could not initialise the required {TARGET_CRS} CRS.", Qgis.Critical)
+        return {"converted": 0, "repointed": 0, "failed": 1}
 
     for layer, source_path in flt_layers:
         source_key = _path_key(source_path)
         output_path = source_path.with_suffix(".tif")
 
         if source_key not in conversions:
-            _log("Converting {} -> {}".format(source_path, output_path))
-            converted, reason = _convert_flt(source_path, output_path, loaded_paths)
-            conversions[source_key] = (converted, output_path, reason)
+            _log(f"Converting {source_path} -> {output_path}")
+            converted, reason, source_crs_assigned = _convert_flt(source_path, output_path, loaded_paths)
+            conversions[source_key] = (converted, output_path, reason, source_crs_assigned)
             if converted:
                 results["converted"] += 1
-                _log("Created TUFLOW 2026.3 GDAL COG: {}".format(output_path))
+                _log(
+                    f"Assigned {TARGET_CRS} to the source FLT and created a TUFLOW 2026.3 GDAL COG "
+                    f"with that internal CRS: {output_path}"
+                )
             else:
                 results["failed"] += 1
                 _log(reason, Qgis.Critical)
 
-        converted, converted_path, reason = conversions[source_key]
+        converted, converted_path, reason, source_crs_assigned = conversions[source_key]
+        if source_crs_assigned:
+            layer.setCrs(target_qgis_crs)
+            source_crs_changed = True
         if not converted:
-            _log("Layer '{}' remains on its FLT source: {}".format(layer.name(), reason), Qgis.Warning)
+            _log(f"Layer '{layer.name()}' remains on its FLT source: {reason}", Qgis.Warning)
             continue
 
-        replaced, replace_reason = _replace_layer_source(layer, converted_path)
+        replaced, replace_reason = _replace_layer_source(layer, converted_path, target_qgis_crs)
         if replaced:
             results["repointed"] += 1
-            _log("Repointed layer '{}' to {}".format(layer.name(), converted_path))
+            _log(f"Repointed layer '{layer.name()}' to {converted_path}")
         else:
             results["failed"] += 1
-            _log("Could not repoint layer '{}': {}".format(layer.name(), replace_reason), Qgis.Critical)
+            _log(f"Could not repoint layer '{layer.name()}': {replace_reason}", Qgis.Critical)
 
-    if results["repointed"]:
+    if source_crs_changed or results["repointed"]:
         project.setDirty(True)
         if SAVE_PROJECT_AFTER_REPLACEMENT:
             if not project.fileName():
                 results["failed"] += 1
                 _log("The project has no filename, so it could not be saved.", Qgis.Critical)
             elif project.write():
-                _log("Saved QGIS project: {}".format(project.fileName()))
+                _log(f"Saved QGIS project: {project.fileName()}")
             else:
                 results["failed"] += 1
-                _log("QGIS could not save the project: {}".format(project.fileName()), Qgis.Critical)
+                _log(f"QGIS could not save the project: {project.fileName()}", Qgis.Critical)
         else:
             _log("Project changes are in memory. Review them, then save the project manually.", Qgis.Warning)
 
@@ -325,5 +456,6 @@ def main() -> Dict[str, int]:
     return results
 
 
-if __name__ == "__main__":
-    main()
+# QGIS's Python editor executes scripts in the console namespace, where
+# ``__name__`` is not necessarily ``"__main__"``.
+main()
