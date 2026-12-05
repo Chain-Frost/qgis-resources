@@ -33,3 +33,36 @@ git submodule update --init qgis-resources
 ## License
 
 This repository is licensed under the [Sustainable Use License v1.0](LICENSE) (`SUL-1.0`).
+
+## FLT conversion scripts
+
+- `scripts/qgis_convert_loaded_flt_to_tif.py` converts loaded FLT rasters to
+  same-stem LZW COG TIFFs with internal overviews and repoints their QGIS layers.
+- `scripts/qgis_convert_active_flt_to_tif.py` retains the original active-layer workflow from #8.
+- [Selected-layer converter](scripts/qgis_convert_selected_flt_to_tif.py) is the
+  maintained preview-first, source-preserving workflow from
+  [ryan-tools #368](https://github.com/Chain-Frost/ryan-tools/pull/368).
+  It processes the Layers panel selection, validates existing and new TIFFs,
+  preserves layer identity and renderer, and never automatically saves the project.
+  It does not assign CRS metadata to the FLT or alter its PRJ. A missing source
+  or CRS requires a deliberate opt-in; the fallback CRS is output assignment,
+  not reprojection.
+
+The loaded-layer and active-layer scripts deliberately assign EPSG:28350 to the source FLT before conversion;
+this can create or update its PRJ sidecar and does not transform coordinates.
+Only use those two scripts where that CRS assignment has been confirmed. Execute explicitly
+from the QGIS Python editor; those two scripts have no read-only preview mode.
+Existing TIFFs are refused by default. Project changes remain in memory unless
+the loaded-layer script's explicit save setting is enabled.
+
+Review delivery 2026-12-01: changed scripts pass Ruff 0.16.6 lint/format and
+Python 3.12 grammar/compilation checks on Windows Python 3.14.4. Native QGIS 4,
+GDAL conversion, layer preservation and Windows/UNC publication acceptance
+remain pending. Local Pyright execution is blocked by endpoint policy. The
+maintained selected-layer converter is separately qualified at its original
+ryan-tools #368 head 4519817b (10 native Linux QGIS 3.40.6/GDAL 3.10.3 tests and
+ordinary Python tests). The resource migration preserves that implementation,
+except for removal of the optional parent package banner, QGIS 4 policy text,
+import placement, test paths and lint adaptation. Windows QGIS 4, desktop UI,
+UNC/mapped-drive and source-integrity acceptance remain required. The resource
+headless CI does not establish native raster correctness.
