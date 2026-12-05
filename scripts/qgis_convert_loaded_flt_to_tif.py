@@ -37,7 +37,7 @@ from qgis.core import (
     QgsRasterLayer,
 )
 
-SCRIPT_VERSION = "2026-11-10.1"
+SCRIPT_VERSION = "2026-12-05.1"
 
 # -----------------------------------------------------------------------------
 # Explicit LZW options prevent ambient GDAL ZSTD overview settings from
@@ -114,7 +114,7 @@ def _decoded_source_path(layer: QgsRasterLayer, project: QgsProject) -> Path | N
 
 def _path_key(path: Path) -> str:
     """Return a case-insensitive lexical key without dereferencing links."""
-    return os.path.normcase(str(path.absolute()))
+    return os.path.normcase(os.path.normpath(str(path.absolute())))
 
 
 def _same_number(left: float | None, right: float | None) -> bool:
@@ -255,6 +255,16 @@ def _remove_temporary_output(temporary_path: Path) -> None:
             _log(f"Could not remove temporary file {path}: {error}", Qgis.Warning)
 
 
+def _publish_output(temporary_path: Path, output_path: Path, *, overwrite: bool) -> None:
+    """Publish a completed TIFF, refusing late arrivals unless overwrite is enabled."""
+    if overwrite:
+        temporary_path.replace(output_path)
+    elif os.name == "nt":
+        temporary_path.rename(output_path)
+    else:
+        output_path.hardlink_to(temporary_path)
+
+
 def _convert_flt(
     source_path: Path,
     output_path: Path,
@@ -324,7 +334,7 @@ def _convert_flt(
         # Repeat the collision check immediately before the atomic rename.
         if output_path.exists() and not OVERWRITE_EXISTING_TIFS:
             return False, f"destination appeared during conversion: {output_path}", True
-        temporary_path.replace(output_path)
+        _publish_output(temporary_path, output_path, overwrite=OVERWRITE_EXISTING_TIFS)
         return True, "", True
     except (OSError, RuntimeError) as error:
         return (
