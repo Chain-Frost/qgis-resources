@@ -66,3 +66,13 @@ except for removal of the optional parent package banner, QGIS 4 policy text,
 import placement, test paths and lint adaptation. Windows QGIS 4, desktop UI,
 UNC/mapped-drive and source-integrity acceptance remain required. The resource
 headless CI does not establish native raster correctness.
+
+## MLGD report layout
+
+`styles/MLGDResultsLayout.qpt` retains the project-specific final depth and
+velocity report layout. It is an XML print template, without embedded model
+rasters or vectors. Its stored layer, atlas and logo references use the
+original Q:, P: and R: project/library locations; rebind them to the intended
+project before use. Those external assets are not bundled. XML parsing was
+checked during the 2026-12-07 parent delivery; native QGIS layout readback and
+rendering remain application acceptance.
